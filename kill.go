@@ -164,17 +164,23 @@ func (a *app) killAll(found, targets []sockets.Listener, opts *options) int {
 		return exitFailed
 	}
 	if len(busy) > 0 && opts.force && opts.signal != syscall.SIGKILL {
-		signalled := map[int]bool{}
+		// The rescan names whoever holds the port now. Signalling that
+		// listener would use its start time, so a pid recycled during
+		// the wait would pass the reuse check and take the SIGKILL.
+		// Compare against the process we already signalled, and send
+		// that record so its start time is what gets checked.
+		signalled := map[int]sockets.Listener{}
 		for _, t := range targets {
-			signalled[t.PID] = true
+			signalled[t.PID] = t
 		}
 		escalated := false
 		for _, l := range uniqueProcs(busy) {
-			if !signalled[l.PID] {
+			orig, targeted := signalled[l.PID]
+			if !targeted || !sameProc(orig, l) {
 				continue
 			}
 			fmt.Fprintf(a.stdout, "%d (%s) still holds port %d after %v\n", l.PID, l.Name, l.Port, opts.wait)
-			ok = a.send(l, syscall.SIGKILL) && ok
+			ok = a.send(orig, syscall.SIGKILL) && ok
 			escalated = true
 		}
 		if escalated {
@@ -194,6 +200,19 @@ func (a *app) killAll(found, targets []sockets.Listener, opts *options) int {
 	return exitOK
 }
 
+// sameProc reports whether b is still the process a identified. Start
+// times are compared only when both are known; a missing one means this
+// backend can't tell (lsof doesn't record it), so the pid stands.
+func sameProc(a, b sockets.Listener) bool {
+	if a.PID != b.PID || a.PID <= 0 {
+		return false
+	}
+	if a.HasStart && b.HasStart {
+		return a.StartTicks == b.StartTicks
+	}
+	return true
+}
+
 // send delivers sig to t and says what happened. It returns false when the
 // signal couldn't be delivered.
 func (a *app) send(t sockets.Listener, sig syscall.Signal) bool {
@@ -201,7 +220,7 @@ func (a *app) send(t sockets.Listener, sig syscall.Signal) bool {
 	if t.HasStart {
 		// The start time pins the process we listed. A plain kill(pid) can
 		// hit whatever has that pid now.
-		err = signalIfSame(t.PID, t.StartTicks, sig)
+		err = a.signalPID(t.PID, t.StartTicks, sig)
 	} else {
 		err = a.kill(t.PID, sig)
 	}
@@ -224,6 +243,15 @@ func (a *app) send(t sockets.Listener, sig syscall.Signal) bool {
 	return false
 }
 
+// signalPID delivers sig to the process that started at start. Tests replace
+// signalChecked; everyone else gets the platform check.
+func (a *app) signalPID(pid int, start uint64, sig syscall.Signal) error {
+	if a.signalChecked != nil {
+		return a.signalChecked(pid, start, sig)
+	}
+	return signalIfSame(pid, start, sig)
+}
+
 // waitFree polls until nothing listens on opts.ports or d has passed, and
 // returns whatever is still listening.
 func (a *app) waitFree(opts *options, d time.Duration) ([]sockets.Listener, error) {
@@ -240,13 +268,15 @@ func (a *app) waitFree(opts *options, d time.Duration) ([]sockets.Listener, erro
 // report prints one line per port and returns false if any is still busy.
 // found is what listened on the ports before any signal was sent.
 func (a *app) report(ports []int, found, busy, targets []sockets.Listener) bool {
-	signalled := map[int]bool{}
+	signalled := map[int]sockets.Listener{}
 	for _, t := range targets {
-		signalled[t.PID] = true
+		signalled[t.PID] = t
 	}
 	listed := map[int]bool{}
 	for _, l := range found {
-		listed[l.PID] = true
+		if l.PID > 0 {
+			listed[l.PID] = true
+		}
 	}
 	holders := map[int][]sockets.Listener{}
 	for _, l := range uniqueByPortPID(busy) {
@@ -262,12 +292,13 @@ func (a *app) report(ports []int, found, busy, targets []sockets.Listener) bool 
 		free = false
 		var who []string
 		for _, h := range hs {
+			orig, targeted := signalled[h.PID]
 			switch {
 			case h.PID <= 0:
 				who = append(who, "a process we can't see")
-			case signalled[h.PID]:
+			case targeted && sameProc(orig, h):
 				who = append(who, fmt.Sprintf("%d (%s)", h.PID, h.Name))
-			case listed[h.PID]:
+			case listed[h.PID] && !targeted:
 				// pid 1 or portkill itself, which pickTargets refused
 				who = append(who, fmt.Sprintf("%d (%s, which portkill won't signal)", h.PID, h.Name))
 			default:
