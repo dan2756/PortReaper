@@ -96,9 +96,14 @@ func runFake(t *testing.T, f *fakeSystem, stdin string, interactive bool, args .
 		stderr:      &stderr,
 		interactive: interactive,
 		kill:        f.kill,
-		poll:        time.Millisecond,
-		self:        f.self,
-		euid:        f.euid,
+		// Listeners in these tests can carry a start time. Keep that path
+		// on the fake, or signalIfSame would signal a real pid.
+		signalChecked: func(pid int, _ uint64, sig syscall.Signal) error {
+			return f.kill(pid, sig)
+		},
+		poll: time.Millisecond,
+		self: f.self,
+		euid: f.euid,
 	}
 	code := a.run(args)
 	return result{code, stdout.String(), stderr.String(), f.sent}
@@ -318,6 +323,32 @@ func TestAlreadyExited(t *testing.T) {
 	f := &fakeSystem{listeners: []sockets.Listener{node(100, 3000)}, vanished: map[int]bool{100: true}}
 	runFake(t, f, "", false, "-y", "3000").
 		expect(t, exitOK, nil, "100 (node) already exited", "port 3000 is free")
+}
+
+func TestForceDoesNotKillReusedPID(t *testing.T) {
+	orig := node(100, 3000)
+	orig.HasStart, orig.StartTicks = true, 10
+	next := node(100, 3000)
+	next.HasStart, next.StartTicks = true, 99
+	next.Name = "nginx"
+	f := &fakeSystem{
+		listeners: []sockets.Listener{orig},
+		successor: map[int]sockets.Listener{100: next},
+	}
+	r := runFake(t, f, "", false, "-yf", "-w", "20ms", "3000")
+	r.expect(t, exitFailed, []string{"100 SIGTERM"},
+		"port 3000 is still in use by 100 (nginx, a new process; is something restarting it?)")
+	if strings.Contains(r.stdout+r.stderr, "SIGKILL") {
+		t.Errorf("a recycled pid must not be signalled:\n%s%s", r.stdout, r.stderr)
+	}
+}
+
+func TestForceKillsWhenStartTimeMatches(t *testing.T) {
+	orig := node(100, 3000)
+	orig.HasStart, orig.StartTicks = true, 10
+	f := &fakeSystem{listeners: []sockets.Listener{orig}, stubborn: map[int]bool{100: true}}
+	runFake(t, f, "", false, "-yf", "-w", "20ms", "3000").
+		expect(t, exitOK, []string{"100 SIGTERM", "100 SIGKILL"}, "still holds port 3000", "port 3000 is free")
 }
 
 func TestRestartedProcessIsNotForceKilled(t *testing.T) {

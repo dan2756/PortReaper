@@ -57,16 +57,17 @@ func main() {
 }
 
 type app struct {
-	backend     sockets.Backend
-	stdin       io.Reader
-	stdout      io.Writer
-	stderr      io.Writer
-	interactive bool // stdin is a terminal we can prompt on
-	width       int  // terminal width for tables; 0 when stdout isn't a terminal
-	kill        func(pid int, sig syscall.Signal) error
-	poll        time.Duration // how often to check whether a port was released
-	self        int           // our own pid, which we never signal
-	euid        int
+	backend       sockets.Backend
+	stdin         io.Reader
+	stdout        io.Writer
+	stderr        io.Writer
+	interactive   bool // stdin is a terminal we can prompt on
+	width         int  // terminal width for tables; 0 when stdout isn't a terminal
+	kill          func(pid int, sig syscall.Signal) error
+	signalChecked func(pid int, start uint64, sig syscall.Signal) error // nil calls signalIfSame
+	poll          time.Duration                                         // how often to check whether a port was released
+	self          int                                                   // our own pid, which we never signal
+	euid          int
 }
 
 func (a *app) errorf(format string, args ...any) {
