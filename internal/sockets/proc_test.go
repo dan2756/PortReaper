@@ -126,6 +126,47 @@ func TestParseProcStatStart(t *testing.T) {
 	}
 }
 
+func TestProcSkipsExitedProcess(t *testing.T) {
+	root := fakeProc(t)
+	// A listener whose only fd was seen, and whose process then exited
+	// before its name or start time could be read. 0x1F90 is port 8080.
+	extra := "   6: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 999001 1 0000000000000000 100 0 0 10 0\n"
+	f, err := os.OpenFile(filepath.Join(root, "net/tcp"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(extra); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "5150", "fd")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[999001]", filepath.Join(dir, "0")); err != nil {
+		t.Fatal(err)
+	}
+
+	ls, err := (&Proc{Root: root, Order: binary.LittleEndian}).Listeners(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range ls {
+		if l.Port == 8080 || l.PID == 5150 {
+			t.Fatalf("exited process was listed: %+v", l)
+		}
+	}
+	var live bool
+	for _, l := range ls {
+		if l.PID == 48213 && l.HasStart {
+			live = true
+		}
+	}
+	if !live {
+		t.Fatal("live process was dropped along with the exited one")
+	}
+}
+
 func TestProcDropsClosedSockets(t *testing.T) {
 	p := &Proc{Root: fakeProc(t), Order: binary.LittleEndian}
 	socks, err := p.readTables(Options{})
