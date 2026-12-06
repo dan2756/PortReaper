@@ -62,6 +62,7 @@ func (p *Proc) Listeners(opts Options) ([]Listener, error) {
 	socks = p.dropClosed(socks, owners, opts)
 	users := userCache{}
 	procs := map[int]procInfo{}
+	gone := map[int]bool{}
 	var out []Listener
 	for _, s := range socks {
 		base := Listener{
@@ -79,9 +80,20 @@ func (p *Proc) Listeners(opts Options) ([]Listener, error) {
 			continue
 		}
 		for _, pid := range pids {
+			if gone[pid] {
+				continue
+			}
 			info, ok := procs[pid]
 			if !ok {
-				info = p.process(pid)
+				var alive bool
+				info, alive = p.process(pid)
+				if !alive {
+					// The process exited after its fd was seen. It has no
+					// start time to pin, so keeping the pid would let a
+					// later kill hit whatever recycled it.
+					gone[pid] = true
+					continue
+				}
 				procs[pid] = info
 			}
 			l := base
@@ -236,23 +248,48 @@ type procInfo struct {
 	hasStart bool
 }
 
-func (p *Proc) process(pid int) procInfo {
+// process reads one process. alive is false when the process has already
+// exited: status, cmdline and stat are all gone. A live process always has
+// those files; a permission error is not "gone".
+func (p *Proc) process(pid int) (info procInfo, alive bool) {
 	dir := filepath.Join(p.root(), strconv.Itoa(pid))
-	info := procInfo{uid: -1}
-	if f, err := os.Open(filepath.Join(dir, "status")); err == nil {
+	info.uid = -1
+	saw, missing := false, 0
+	note := func(err error) {
+		switch {
+		case err == nil:
+			saw = true
+		case errors.Is(err, fs.ErrNotExist):
+			missing++
+		}
+	}
+
+	f, err := os.Open(filepath.Join(dir, "status"))
+	if err == nil {
 		info = parseStatus(f)
 		f.Close()
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
+	note(err)
+
+	b, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if err == nil {
 		info.cmdline = parseCmdline(b)
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "stat")); err == nil {
+	note(err)
+
+	b, err = os.ReadFile(filepath.Join(dir, "stat"))
+	if err == nil {
 		if start, ok := ParseProcStatStart(b); ok {
 			info.start = start
 			info.hasStart = true
 		}
 	}
-	return info
+	note(err)
+
+	if !saw && missing == 3 {
+		return procInfo{}, false
+	}
+	return info, true
 }
 
 // ParseProcStatStart returns the starttime field of a /proc/<pid>/stat
