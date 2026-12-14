@@ -284,6 +284,33 @@ func TestProcDropsClosedSockets(t *testing.T) {
 	}
 }
 
+func TestProcDropsReusedInode(t *testing.T) {
+	p := &Proc{Root: fakeProc(t), Order: binary.LittleEndian}
+	socks, err := p.readTables(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[uint64]bool{}
+	for _, s := range socks {
+		want[s.inode] = true
+	}
+	owners := p.socketOwners(want)
+	// inode 22140 is 0.0.0.0:22 and has no visible owner. A stale first
+	// read can still hold that inode against another address or protocol
+	// after the socket was freed and the inode reused.
+	stale := []tableSocket{
+		{procSocket{addr: netip.MustParseAddrPort("127.0.0.1:9"), inode: 22140}, "tcp"},
+		{procSocket{addr: netip.MustParseAddrPort("0.0.0.0:22"), inode: 22140}, "udp"},
+	}
+	var got []string
+	for _, s := range p.dropClosed(append(socks, stale...), owners, Options{}) {
+		got = append(got, s.proto+" "+s.addr.String())
+	}
+	if g, w := strings.Join(got, " "), "tcp 127.0.0.53:53 tcp 0.0.0.0:22 tcp 127.0.0.1:3000"; g != w {
+		t.Errorf("kept %s, want %s", g, w)
+	}
+}
+
 func TestProcBackendMissingTable(t *testing.T) {
 	p := &Proc{Root: t.TempDir()}
 	if _, err := p.Listeners(Options{}); err == nil {
