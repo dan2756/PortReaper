@@ -141,7 +141,9 @@ func (p *Proc) readTables(opts Options) ([]tableSocket, error) {
 // drops the ones that are gone by then. A process that exits while
 // socketOwners walks /proc leaves its socket in the tables read before but
 // no fd to find it by; that socket is being freed, not held by a process
-// portkill can't see.
+// portkill can't see. An inode still in the table but bound to a different
+// address was freed and reused, so the row from the first read is not that
+// socket either.
 func (p *Proc) dropClosed(socks []tableSocket, owners map[uint64][]int, opts Options) []tableSocket {
 	orphan := func(s tableSocket) bool { return len(owners[s.inode]) == 0 }
 	if !slices.ContainsFunc(socks, orphan) {
@@ -151,12 +153,19 @@ func (p *Proc) dropClosed(socks []tableSocket, owners map[uint64][]int, opts Opt
 	if err != nil {
 		return socks
 	}
-	still := make(map[uint64]bool, len(again))
+	still := make(map[uint64]tableSocket, len(again))
 	for _, s := range again {
-		still[s.inode] = true
+		still[s.inode] = s
 	}
 	return slices.DeleteFunc(socks, func(s tableSocket) bool {
-		return orphan(s) && !still[s.inode]
+		if !orphan(s) {
+			return false
+		}
+		cur, ok := still[s.inode]
+		if !ok {
+			return true
+		}
+		return cur.addr != s.addr || cur.proto != s.proto
 	})
 }
 
