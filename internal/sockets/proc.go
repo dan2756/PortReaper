@@ -88,9 +88,9 @@ func (p *Proc) Listeners(opts Options) ([]Listener, error) {
 				var alive bool
 				info, alive = p.process(pid)
 				if !alive {
-					// The process exited after its fd was seen. It has no
-					// start time to pin, so keeping the pid would let a
-					// later kill hit whatever recycled it.
+					// The process exited, or the pid was reused, while we
+					// read it. Keeping the pid would let a later kill hit
+					// whatever has that number now.
 					gone[pid] = true
 					continue
 				}
@@ -248,48 +248,66 @@ type procInfo struct {
 	hasStart bool
 }
 
-// process reads one process. alive is false when the process has already
-// exited: status, cmdline and stat are all gone. A live process always has
-// those files; a permission error is not "gone".
+// process reads one process. alive is false when the process exited during
+// the read or its pid was taken by someone else. A live process always has
+// status, cmdline and stat; a permission error is not "gone".
 func (p *Proc) process(pid int) (info procInfo, alive bool) {
 	dir := filepath.Join(p.root(), strconv.Itoa(pid))
-	info.uid = -1
-	saw, missing := false, 0
-	note := func(err error) {
-		switch {
-		case err == nil:
-			saw = true
-		case errors.Is(err, fs.ErrNotExist):
-			missing++
-		}
-	}
+	statPath := filepath.Join(dir, "stat")
+	// stat is read twice, around the other files, so a pid recycled in
+	// between shows up as two different start times.
+	stat1, stat1Err := os.ReadFile(statPath)
 
-	f, err := os.Open(filepath.Join(dir, "status"))
-	if err == nil {
+	info.uid = -1
+	f, statusErr := os.Open(filepath.Join(dir, "status"))
+	if statusErr == nil {
 		info = parseStatus(f)
 		f.Close()
 	}
-	note(err)
 
-	b, err := os.ReadFile(filepath.Join(dir, "cmdline"))
-	if err == nil {
-		info.cmdline = parseCmdline(b)
+	cmdline, cmdlineErr := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if cmdlineErr == nil {
+		info.cmdline = parseCmdline(cmdline)
 	}
-	note(err)
 
-	b, err = os.ReadFile(filepath.Join(dir, "stat"))
-	if err == nil {
-		if start, ok := ParseProcStatStart(b); ok {
-			info.start = start
-			info.hasStart = true
-		}
-	}
-	note(err)
-
-	if !saw && missing == 3 {
+	stat2, stat2Err := os.ReadFile(statPath)
+	start, hasStart, alive := checkedProc(stat1, stat1Err, stat2, stat2Err, statusErr, cmdlineErr)
+	if !alive {
 		return procInfo{}, false
 	}
+	info.start = start
+	info.hasStart = hasStart
 	return info, true
+}
+
+// checkedProc reports whether the process those reads describe is still the
+// one the read started on. A file that disappeared means it exited. Two
+// different start times mean the pid was reused. A permission error leaves
+// the process in the result, without a start time when stat could not be read.
+func checkedProc(stat1 []byte, stat1Err error, stat2 []byte, stat2Err error, statusErr, cmdlineErr error) (start uint64, hasStart, alive bool) {
+	for _, err := range []error{stat1Err, stat2Err, statusErr, cmdlineErr} {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, false, false
+		}
+	}
+	var s1, s2 uint64
+	var ok1, ok2 bool
+	if stat1Err == nil {
+		s1, ok1 = ParseProcStatStart(stat1)
+	}
+	if stat2Err == nil {
+		s2, ok2 = ParseProcStatStart(stat2)
+	}
+	if ok1 && ok2 && s1 != s2 {
+		return 0, false, false
+	}
+	if ok2 {
+		return s2, true, true
+	}
+	if ok1 {
+		return s1, true, true
+	}
+	return 0, false, true
 }
 
 // ParseProcStatStart returns the starttime field of a /proc/<pid>/stat

@@ -3,6 +3,7 @@ package sockets
 import (
 	"encoding/binary"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -57,6 +58,7 @@ func fakeProc(t *testing.T) string {
 	for _, pid := range []int{900, 901} {
 		write(fmt.Sprintf("%d/status", pid), "Name:\tsystemd-resolve\nPPid:\t1\nUid:\t101\t101\t101\t101\n")
 		write(fmt.Sprintf("%d/cmdline", pid), "/lib/systemd/systemd-resolved\x00")
+		write(fmt.Sprintf("%d/stat", pid), fmt.Sprintf("%d (systemd-resolve) S 1 %d %d 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d\n", pid, pid, pid, 1000+pid))
 		fds(pid, "socket:[19873]")
 	}
 
@@ -94,8 +96,8 @@ func TestProcBackend(t *testing.T) {
 				t.Errorf("node start = %d (known %v), want 4242", l.StartTicks, l.HasStart)
 			}
 		case 900, 901:
-			if l.HasStart {
-				t.Errorf("pid %d has no stat file, HasStart = true", l.PID)
+			if !l.HasStart || l.StartTicks != uint64(1000+l.PID) {
+				t.Errorf("pid %d start = %d (known %v), want %d", l.PID, l.StartTicks, l.HasStart, 1000+l.PID)
 			}
 		}
 	}
@@ -123,6 +125,97 @@ func TestParseProcStatStart(t *testing.T) {
 	got, ok := ParseProcStatStart([]byte("1 (init) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0\n"))
 	if !ok || got != 0 {
 		t.Errorf("start time 0 = %d, %v; want 0, true", got, ok)
+	}
+}
+
+func TestCheckedProc(t *testing.T) {
+	stat := func(start uint64) []byte {
+		return []byte(fmt.Sprintf("1 (node) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 %d\n", start))
+	}
+	gone := fs.ErrNotExist
+	denied := fs.ErrPermission
+
+	start, has, alive := checkedProc(stat(10), nil, stat(10), nil, nil, nil)
+	if !alive || !has || start != 10 {
+		t.Fatalf("stable process = %d, has %v, alive %v", start, has, alive)
+	}
+	// A start time of 0 means the process began at boot, not "unknown".
+	start, has, alive = checkedProc(stat(0), nil, stat(0), nil, nil, nil)
+	if !alive || !has || start != 0 {
+		t.Fatalf("start time 0 = %d, has %v, alive %v", start, has, alive)
+	}
+	if _, _, alive := checkedProc(stat(10), nil, stat(99), nil, nil, nil); alive {
+		t.Fatal("a pid whose start time changed was kept")
+	}
+	for _, tc := range []struct {
+		name                                  string
+		stat1Err, stat2Err, statusErr, cmdErr error
+	}{
+		{"stat gone", nil, gone, nil, nil},
+		{"no stat", gone, gone, nil, nil},
+		{"status gone", nil, nil, gone, nil},
+		{"cmdline gone", nil, nil, nil, gone},
+	} {
+		if _, _, alive := checkedProc(stat(10), tc.stat1Err, stat(10), tc.stat2Err, tc.statusErr, tc.cmdErr); alive {
+			t.Errorf("%s: process was kept", tc.name)
+		}
+	}
+	start, has, alive = checkedProc(nil, denied, nil, denied, nil, nil)
+	if !alive || has || start != 0 {
+		t.Fatalf("unreadable stat = %d, has %v, alive %v; want kept without a start time", start, has, alive)
+	}
+}
+
+func TestProcSkipsProcessMissingStat(t *testing.T) {
+	root := fakeProc(t)
+	if err := os.Remove(filepath.Join(root, "48213", "stat")); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := (&Proc{Root: root, Order: binary.LittleEndian}).Listeners(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range ls {
+		if l.PID == 48213 || l.Port == 3000 {
+			t.Fatalf("process without stat was listed: %+v", l)
+		}
+	}
+	var shared bool
+	for _, l := range ls {
+		if l.PID == 900 {
+			shared = true
+		}
+	}
+	if !shared {
+		t.Fatal("a live process was dropped along with the one missing stat")
+	}
+}
+
+func TestProcKeepsProcessWhenStatUnreadable(t *testing.T) {
+	root := fakeProc(t)
+	stat := filepath.Join(root, "48213", "stat")
+	if err := os.Chmod(stat, 0); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := (&Proc{Root: root, Order: binary.LittleEndian}).Listeners(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, l := range ls {
+		if l.PID != 48213 {
+			continue
+		}
+		found = true
+		if l.HasStart {
+			t.Errorf("unreadable stat set a start time: %+v", l)
+		}
+		if l.Name != "node" || l.Command != "node server.js --port 3000" {
+			t.Errorf("process identity = %+v", l)
+		}
+	}
+	if !found {
+		t.Fatal("process with an unreadable stat was dropped")
 	}
 }
 
