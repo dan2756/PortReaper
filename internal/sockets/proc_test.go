@@ -266,17 +266,12 @@ func TestProcDropsClosedSockets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[uint64]bool{}
-	for _, s := range socks {
-		want[s.inode] = true
-	}
-	owners := p.socketOwners(want)
 	// A socket from an earlier read whose process has exited since: it has
 	// no owner and is no longer in the table. sshd's socket has no visible
 	// owner either, but it's still there.
 	gone := tableSocket{procSocket{addr: netip.MustParseAddrPort("127.0.0.1:41220"), inode: 777}, "tcp"}
 	var got []string
-	for _, s := range p.dropClosed(append(socks, gone), owners, Options{}) {
+	for _, s := range p.dropClosed(append(socks, gone), Options{}) {
 		got = append(got, s.addr.String())
 	}
 	if g, w := strings.Join(got, " "), "127.0.0.53:53 0.0.0.0:22 127.0.0.1:3000"; g != w {
@@ -290,11 +285,6 @@ func TestProcDropsReusedInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[uint64]bool{}
-	for _, s := range socks {
-		want[s.inode] = true
-	}
-	owners := p.socketOwners(want)
 	// inode 22140 is 0.0.0.0:22 and has no visible owner. A stale first
 	// read can still hold that inode against another address or protocol
 	// after the socket was freed and the inode reused.
@@ -303,11 +293,51 @@ func TestProcDropsReusedInode(t *testing.T) {
 		{procSocket{addr: netip.MustParseAddrPort("0.0.0.0:22"), inode: 22140}, "udp"},
 	}
 	var got []string
-	for _, s := range p.dropClosed(append(socks, stale...), owners, Options{}) {
+	for _, s := range p.dropClosed(append(socks, stale...), Options{}) {
 		got = append(got, s.proto+" "+s.addr.String())
 	}
 	if g, w := strings.Join(got, " "), "tcp 127.0.0.53:53 tcp 0.0.0.0:22 tcp 127.0.0.1:3000"; g != w {
 		t.Errorf("kept %s, want %s", g, w)
+	}
+}
+
+func TestProcDropsOwnedSocketWhenInodeMoves(t *testing.T) {
+	root := fakeProc(t)
+	p := &Proc{Root: root, Order: binary.LittleEndian}
+	socks, err := p.readTables(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// node still holds inode 418877, but the socket was rebound to another
+	// port and the inode reused. The first read's 127.0.0.1:3000 row must
+	// not keep that owner: a later kill of port 3000 would hit node.
+	tcp := filepath.Join(root, "net/tcp")
+	b, err := os.ReadFile(tcp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := strings.Replace(string(b), "0100007F:0BB8", "0100007F:0FA0", 1) // 3000 -> 4000
+	if moved == string(b) {
+		t.Fatal("fixture no longer has node on port 3000")
+	}
+	if err := os.WriteFile(tcp, []byte(moved), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range p.dropClosed(socks, Options{}) {
+		got = append(got, s.addr.String())
+	}
+	if g, w := strings.Join(got, " "), "127.0.0.53:53 0.0.0.0:22"; g != w {
+		t.Errorf("kept %s, want %s", g, w)
+	}
+}
+
+func TestStillBoundKeepsDistinctInodeZeroSockets(t *testing.T) {
+	a := tableSocket{procSocket{addr: netip.MustParseAddrPort("0.0.0.0:22"), inode: 0}, "tcp"}
+	b := tableSocket{procSocket{addr: netip.MustParseAddrPort("0.0.0.0:80"), inode: 0}, "tcp"}
+	got := stillBound([]tableSocket{a, b}, []tableSocket{a, b})
+	if len(got) != 2 {
+		t.Fatalf("kept %d inode-0 sockets, want 2: %+v", len(got), got)
 	}
 }
 
