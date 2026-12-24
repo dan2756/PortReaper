@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,7 +60,7 @@ func (p *Proc) Listeners(opts Options) ([]Listener, error) {
 	}
 
 	owners := p.socketOwners(want)
-	socks = p.dropClosed(socks, owners, opts)
+	socks = p.dropClosed(socks, opts)
 	users := userCache{}
 	procs := map[int]procInfo{}
 	gone := map[int]bool{}
@@ -137,35 +138,38 @@ func (p *Proc) readTables(opts Options) ([]tableSocket, error) {
 	return socks, nil
 }
 
-// dropClosed reads the tables again when some sockets have no owner, and
-// drops the ones that are gone by then. A process that exits while
-// socketOwners walks /proc leaves its socket in the tables read before but
-// no fd to find it by; that socket is being freed, not held by a process
-// portkill can't see. An inode still in the table but bound to a different
-// address was freed and reused, so the row from the first read is not that
-// socket either.
-func (p *Proc) dropClosed(socks []tableSocket, owners map[uint64][]int, opts Options) []tableSocket {
-	orphan := func(s tableSocket) bool { return len(owners[s.inode]) == 0 }
-	if !slices.ContainsFunc(socks, orphan) {
-		return socks
-	}
+// dropClosed reads the tables again and drops rows that are no longer the
+// same socket. A process that exits while socketOwners walks /proc leaves
+// its socket in the tables read before but no fd to find it by; that socket
+// is being freed, not held by a process portkill can't see. An inode still
+// in the table but bound to a different address was freed and reused, so
+// the row from the first read is not that socket either, even when the
+// walk found a process holding the reused inode. Keeping that row would
+// report the new owner on the old port.
+func (p *Proc) dropClosed(socks []tableSocket, opts Options) []tableSocket {
 	again, err := p.readTables(opts)
 	if err != nil {
 		return socks
 	}
-	still := make(map[uint64]tableSocket, len(again))
-	for _, s := range again {
-		still[s.inode] = s
+	return stillBound(socks, again)
+}
+
+// stillBound keeps sockets from first that the second read still shows at
+// the same inode, address and protocol. Inode 0 is not unique (the kernel
+// uses it when the real inode is hidden), so identity has to include the
+// address.
+func stillBound(first, second []tableSocket) []tableSocket {
+	type id struct {
+		inode uint64
+		addr  netip.AddrPort
+		proto string
 	}
-	return slices.DeleteFunc(socks, func(s tableSocket) bool {
-		if !orphan(s) {
-			return false
-		}
-		cur, ok := still[s.inode]
-		if !ok {
-			return true
-		}
-		return cur.addr != s.addr || cur.proto != s.proto
+	live := make(map[id]bool, len(second))
+	for _, s := range second {
+		live[id{s.inode, s.addr, s.proto}] = true
+	}
+	return slices.DeleteFunc(first, func(s tableSocket) bool {
+		return !live[id{s.inode, s.addr, s.proto}]
 	})
 }
 
